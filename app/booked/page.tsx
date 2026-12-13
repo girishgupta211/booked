@@ -9,6 +9,7 @@ import {
   Clock,
   CreditCard,
   Loader2,
+  Lock,
   Mail,
   Pause,
   Play,
@@ -16,7 +17,9 @@ import {
   Search,
   Send,
   Settings2,
+  ShieldCheck,
   Sparkles,
+  Unlock,
   Zap,
 } from 'lucide-react'
 import AppShell from '@/components/AppShell'
@@ -223,6 +226,35 @@ export default function BookedPage() {
       await refreshAll()
     } catch {
       setError('Network error generating Stripe Payment Link')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleUnlockContact(run: AgentRunSummary) {
+    setBusyAction(`unlock_${run.id}`)
+    setError(null)
+    try {
+      const res = await fetch(`/api/booked/runs/${run.id}/unlock-contact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      })
+      const json = await res.json()
+      if (!res.ok) {
+        setError(json.error || 'Could not unlock contact PII')
+        return
+      }
+      const fullName = `${json.lead?.firstName ?? ''} ${json.lead?.lastName ?? ''}`.trim()
+      const emailStr = json.lead?.email ? ` (${json.lead.email})` : ''
+      const priceUsd = ((json.chargedCents ?? 150) / 100).toFixed(2)
+      setActionMsg(
+        json.alreadyUnlocked
+          ? `Contact already unlocked: ${fullName}${emailStr}`
+          : `Unlocked Contact Escrow for ${fullName}${emailStr} — $${priceUsd} metered via Stripe Billing!`,
+      )
+      await refreshAll()
+    } catch {
+      setError('Network error unlocking contact PII')
     } finally {
       setBusyAction(null)
     }
@@ -736,12 +768,28 @@ export default function BookedPage() {
                         className="p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3 hover:bg-gray-50/70 dark:hover:bg-gray-800/30"
                       >
                         <div className="min-w-0 space-y-0.5">
-                          <p className="text-sm font-semibold text-gray-900 dark:text-gray-100 truncate">
-                            {r.lead.firstName} {r.lead.lastName ?? ''}
-                            {r.lead.company ? (
-                              <span className="font-normal text-gray-500"> · {r.lead.company}</span>
-                            ) : null}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-semibold text-gray-900 dark:text-gray-100 truncate">
+                              {r.lead.firstName} {r.lead.lastName ?? ''}
+                              {r.lead.company ? (
+                                <span className="font-normal text-gray-500"> · {r.lead.company}</span>
+                              ) : null}
+                            </p>
+                            {r.contactEscrowed ? (
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800"
+                                title="Anti-leakage Contact Escrow: PII is masked until prospect replies positively, books a verified meeting, or is unlocked via Stripe Billing."
+                              >
+                                <Lock className="w-2.5 h-2.5" />
+                                PII Escrowed
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800">
+                                <ShieldCheck className="w-2.5 h-2.5" />
+                                Contact Unlocked
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs text-gray-500 truncate">
                             {r.lead.email || 'No email'} · ICP {r.lead.score}/100 · Follow-ups {r.followUpsSent} · Events {r._count.events}
                           </p>
@@ -752,7 +800,23 @@ export default function BookedPage() {
                           )}
                         </div>
                         <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
-                          {r.lead.email && r.currentStep !== 'waiting_reply' && r.currentStep !== 'meeting_verified' && (
+                          {r.contactEscrowed && (
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              onClick={() => void handleUnlockContact(r)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-600 text-white shadow-2xs disabled:opacity-50 transition-colors cursor-pointer"
+                              title="Unlock raw email, surname, company & LinkedIn URL immediately via Stripe Billing Meter"
+                            >
+                              {busyAction === `unlock_${r.id}` ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Unlock className="w-3 h-3" />
+                              )}
+                              Unlock (${((r.unlockPriceCents ?? 150) / 100).toFixed(2)})
+                            </button>
+                          )}
+                          {!r.contactEscrowed && r.lead.email && r.currentStep !== 'waiting_reply' && r.currentStep !== 'meeting_verified' && (
                             <button
                               type="button"
                               disabled={busyAction !== null}

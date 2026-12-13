@@ -32,7 +32,11 @@ import {
 import AppShell from '@/components/AppShell'
 import { EmbeddedCheckoutDrawer } from '@/components/EmbeddedCheckoutDrawer'
 
-type OutcomeType = 'lead_researched' | 'positive_reply' | 'meeting_verified'
+type OutcomeType =
+  | 'lead_researched'
+  | 'contact_unlocked'
+  | 'positive_reply'
+  | 'meeting_verified'
 
 interface DemoSnapshot {
   stripeConfigured: boolean
@@ -999,7 +1003,7 @@ export default function StripeDemoHubPage() {
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
                 {[
                   {
                     type: 'lead_researched' as const,
@@ -1008,6 +1012,14 @@ export default function StripeDemoHubPage() {
                     sub: 'booked_lead_researched',
                     count: data?.agent?.leadsResearched ?? 0,
                     btnClass: 'bg-slate-900 hover:bg-slate-800 text-white',
+                  },
+                  {
+                    type: 'contact_unlocked' as const,
+                    title: 'Contact Escrow Unlock',
+                    price: '$1.50 → $1.00',
+                    sub: 'booked_contact_unlocked',
+                    count: (data?.outcomes ?? []).filter((o) => o.type === 'contact_unlocked' && o.status === 'charged').length,
+                    btnClass: 'bg-amber-600 hover:bg-amber-700 text-white',
                   },
                   {
                     type: 'positive_reply' as const,

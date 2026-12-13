@@ -144,15 +144,6 @@ async function seedJudgeWorkspaceOnce(userId: string): Promise<void> {
         headline: 'Head of Treasury & Settlement',
         status: 'replied',
       },
-      {
-        userId,
-        profileId: `demo-priya-${userId.slice(-4)}`,
-        name: 'Priya Nair',
-        email: 'priya.nair@apextreasury.io',
-        company: 'Apex Treasury US',
-        headline: 'VP Finance Operations',
-        status: 'sent',
-      },
     ],
     skipDuplicates: true,
   })
