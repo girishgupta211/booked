@@ -549,6 +549,7 @@ export default function StripeDemoHubPage() {
         })
         const json = (await res.json()) as {
           ok?: boolean
+          refundCents?: number
           refundedCents?: number
           stripeAction?: string
           error?: string
@@ -563,9 +564,10 @@ export default function StripeDemoHubPage() {
           })
           return
         }
+        const creditedCents = json.refundCents ?? json.refundedCents ?? 0
         pushLog({
           api: 'billing.meterEventAdjustments.create (cancel)',
-          summary: `Cancelled meter event & re-credited ${fmtUsd(json.refundedCents ?? 0)} to agent wallet`,
+          summary: `Cancelled meter event & re-credited ${fmtUsd(creditedCents)} to agent wallet`,
           resourceIds: [outcomeId],
           latencyMs,
           status: 'ok',
@@ -592,7 +594,11 @@ export default function StripeDemoHubPage() {
           prepaidCreditCents: 10000,
         }),
       })
-      const json = (await res.json()) as ClockSimulationResult & { error?: string }
+      const json = (await res.json()) as ClockSimulationResult & {
+        clockId?: string
+        status?: string | null
+        error?: string
+      }
       if (!res.ok || json.error) {
         pushLog({
           api: 'testHelpers.testClocks (30-day advance)',
@@ -603,11 +609,16 @@ export default function StripeDemoHubPage() {
         })
         return
       }
-      setClockResult(json)
+      const normalizedClock: ClockSimulationResult = {
+        ...json,
+        testClockId: json.testClockId || json.clockId || '',
+        invoiceStatus: json.invoiceStatus || json.status || 'paid',
+      }
+      setClockResult(normalizedClock)
       pushLog({
         api: 'testHelpers.testClocks.advance → invoices.finalizeInvoice',
         summary: `30-day cycle finalized: ${fmtUsd(json.subtotalCents)} subtotal, -${fmtUsd(json.creditAppliedCents)} CreditGrant → ${fmtUsd(json.amountPaidCents)} paid`,
-        resourceIds: [json.testClockId, json.creditGrantId, json.invoiceId],
+        resourceIds: [normalizedClock.testClockId, json.creditGrantId, json.invoiceId].filter(Boolean),
         externalUrl: json.hostedInvoiceUrl ?? undefined,
         latencyMs,
         status: 'ok',

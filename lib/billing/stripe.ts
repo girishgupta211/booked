@@ -489,7 +489,9 @@ export async function ensureCustomer(userId: string): Promise<string> {
     where: { id: userId },
     select: { id: true, email: true, name: true, stripeCustomerId: true },
   })
-  if (user.stripeCustomerId) return user.stripeCustomerId
+  if (user.stripeCustomerId && !user.stripeCustomerId.startsWith('cus_sandbox_')) {
+    return user.stripeCustomerId
+  }
 
   const stripe = getStripe()
   const customer = await stripe.customers.create({
@@ -518,7 +520,9 @@ export async function ensureMeteredSubscription(
     where: { id: userId },
     select: { stripeSubscriptionId: true },
   })
-  if (user.stripeSubscriptionId) return user.stripeSubscriptionId
+  if (user.stripeSubscriptionId && !user.stripeSubscriptionId.startsWith('sub_sandbox_')) {
+    return user.stripeSubscriptionId
+  }
 
   const stripe = getStripe()
   const tieredKeys = (Object.keys(METER_SPECS) as OutcomeType[]).map(
