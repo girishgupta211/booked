@@ -338,6 +338,13 @@ export default function HackathonPitchPage() {
                 Launch Interactive Demo (/stripe-demo)
                 <ArrowRight className="w-4 h-4" />
               </Link>
+              <Link
+                href="/demo-video"
+                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl text-sm font-bold bg-indigo-500 hover:bg-indigo-400 text-white shadow-lg transition"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                Watch 2-Min Demo Video
+              </Link>
               <a
                 href={HOSTED_INVOICE_PROOF}
                 target="_blank"
