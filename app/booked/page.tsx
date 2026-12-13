@@ -1,0 +1,889 @@
+'use client'
+
+import { useCallback, useEffect, useState } from 'react'
+import Link from 'next/link'
+import {
+  AlertTriangle,
+  Bot,
+  CalendarCheck,
+  Clock,
+  CreditCard,
+  Loader2,
+  Mail,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+  Send,
+  Settings2,
+  Sparkles,
+  Zap,
+} from 'lucide-react'
+import AppShell from '@/components/AppShell'
+import { BookedWizard } from '@/components/booked/BookedWizard'
+import { BookedRunDrawer } from '@/components/booked/BookedRunDrawer'
+import { LinkedInAutopilotBanner } from '@/components/LinkedInAutopilotBanner'
+import {
+  type AutopilotBatchState,
+  loadAutopilotBatchFromSession,
+  startOneClickLinkedInAutopilot,
+} from '@/lib/linkedinAutopilotClient'
+import type { AgentRunSummary, BookedDashboardData } from '@/components/booked/types'
+
+// Steps where the first cold email has not gone out yet (mirrors /api/booked/blast).
+const UNSENT_EMAIL_STEPS = new Set(['research', 'draft', 'awaiting_approval', 'send', 'failed'])
+
+// Runs in these steps already replied, booked or ended — a cold DM would be wrong.
+const NO_DM_STEPS = new Set([
+  'reply_received',
+  'classifying',
+  'handling_objection',
+  'booking',
+  'meeting_proposed',
+  'meeting_verified',
+  'completed',
+  'closed',
+])
+
+const FUNNEL_LABELS: Array<{ key: string; label: string }> = [
+  { key: 'draft', label: 'Drafting' },
+  { key: 'awaiting_approval', label: 'Approval Queue' },
+  { key: 'send', label: 'Ready to Send' },
+  { key: 'waiting_reply', label: 'Waiting Reply' },
+  { key: 'classifying', label: 'Classifying' },
+  { key: 'handling_objection', label: 'Rebuttal' },
+  { key: 'booking', label: 'Booking' },
+  { key: 'meeting_proposed', label: 'Meeting Pending' },
+  { key: 'meeting_verified', label: 'Verified' },
+  { key: 'closed', label: 'Closed' },
+  { key: 'failed', label: 'Failed' },
+]
+
+function formatRelativeAge(iso: string | null): string {
+  if (!iso) return 'Never ran'
+  const diffMin = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 60_000))
+  if (diffMin < 1) return 'Just now'
+  if (diffMin < 60) return `${diffMin}m ago`
+  const hrs = Math.floor(diffMin / 60)
+  return `${hrs}h ${diffMin % 60}m ago`
+}
+
+function StatusBadge({ status }: { status: string }) {
+  const map: Record<string, string> = {
+    running: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300',
+    paused: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300',
+    out_of_credits: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300',
+    idle: 'bg-gray-100 text-gray-600 border-gray-200 dark:bg-gray-800 dark:text-gray-300',
+  }
+  return (
+    <span
+      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border capitalize ${
+        map[status] || map.idle
+      }`}
+    >
+      {status.replace(/_/g, ' ')}
+    </span>
+  )
+}
+
+function formatFriendlyRunError(raw: string | null): string | null {
+  if (!raw) return null
+  if (/401|authentication_error|invalid x-api-key|No AI provider/i.test(raw)) {
+    return 'Ready to send — click "1-Click Send All" above to message immediately.'
+  }
+  return raw.length > 120 ? `${raw.slice(0, 117)}…` : raw
+}
+
+export default function BookedPage() {
+  const [dash, setDash] = useState<BookedDashboardData | null>(null)
+  const [runs, setRuns] = useState<AgentRunSummary[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [actionMsg, setActionMsg] = useState<string | null>(null)
+  const [emailSetupBanner, setEmailSetupBanner] = useState(false)
+  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [autopilotBatch, setAutopilotBatch] = useState<AutopilotBatchState | null>(null)
+
+  const [editingWizard, setEditingWizard] = useState(false)
+  const [activeTab, setActiveTab] = useState<'runs' | 'outcomes'>('runs')
+  const [stepFilter, setStepFilter] = useState<string>('all')
+  const [searchQ, setSearchQ] = useState('')
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
+
+  useEffect(() => {
+    setAutopilotBatch(loadAutopilotBatchFromSession())
+  }, [])
+
+  const refreshAll = useCallback(async (step = stepFilter, query = searchQ) => {
+    try {
+      const [agentRes, runsRes] = await Promise.all([
+        fetch('/api/booked/agent'),
+        fetch(`/api/booked/runs?step=${encodeURIComponent(step)}&q=${encodeURIComponent(query)}`),
+      ])
+      const agentJson = await agentRes.json()
+      const runsJson = await runsRes.json()
+      if (!agentRes.ok) {
+        setError(agentJson.error || 'Failed to load Booked Agent')
+        return
+      }
+      setDash(agentJson)
+      setRuns(runsJson.runs ?? [])
+      setError(null)
+    } catch {
+      setError('Network error loading Booked Agent dashboard')
+    } finally {
+      setLoading(false)
+    }
+  }, [stepFilter, searchQ])
+
+  useEffect(() => {
+    let active = true
+    Promise.all([
+      fetch('/api/booked/agent').then(async (r) => ({ ok: r.ok, data: await r.json() })),
+      fetch(`/api/booked/runs?step=${encodeURIComponent(stepFilter)}&q=${encodeURIComponent(searchQ)}`).then(
+        async (r) => ({ ok: r.ok, data: await r.json() }),
+      ),
+    ])
+      .then(([agentRes, runsRes]) => {
+        if (!active) return
+        if (!agentRes.ok) {
+          setError(agentRes.data.error || 'Failed to load Booked Agent')
+        } else {
+          setDash(agentRes.data)
+          setRuns(runsRes.data.runs ?? [])
+          setError(null)
+        }
+      })
+      .catch(() => {
+        if (active) setError('Network error loading Booked Agent dashboard')
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [stepFilter, searchQ])
+
+  async function runAgentCommand(action: 'start' | 'pause' | 'resume' | 'run_now') {
+    setBusyAction(action)
+    setActionMsg(null)
+    setError(null)
+    try {
+      const res = await fetch('/api/booked/agent', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      })
+      const json = await res.json()
+      if (!res.ok) {
+        setError(json.error || `Could not perform ${action}`)
+        return
+      }
+      if (action === 'run_now') {
+        const t = json.tick
+        setActionMsg(
+          t?.killed
+            ? 'Global kill switch active (BOOKED_ENABLED=false)'
+            : `Tick complete: ${t?.researched ?? 0} lead(s) researched, ${t?.runsProcessed ?? 0} step(s) processed.`,
+        )
+      }
+      await refreshAll()
+    } catch {
+      setError('Network error executing agent command')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleCreateDealPaymentLink(run: AgentRunSummary) {
+    setBusyAction(`deallink_${run.id}`)
+    setError(null)
+    setActionMsg(null)
+    try {
+      const res = await fetch('/api/stripe/deal-link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          runId: run.id,
+          amountCents: 250000,
+          currency: 'usd',
+          createQuote: true,
+        }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok || !json.url) {
+        setError(json.error || 'Could not generate Stripe Payment Link')
+        return
+      }
+      navigator.clipboard?.writeText(json.url).catch(() => {})
+      setActionMsg(
+        `Copied Stripe Payment Link (${json.url})${json.quoteId ? ` + finalized Quote ${json.quoteId}` : ''}! CRM Deal auto-marks Closed Won when paid.`,
+      )
+      await refreshAll()
+    } catch {
+      setError('Network error generating Stripe Payment Link')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleDisputeOutcome(outcomeId: string) {
+    setBusyAction(`refund_${outcomeId}`)
+    setError(null)
+    try {
+      const res = await fetch('/api/billing/refund', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ outcomeId, reason: 'Customer dispute via Booked Ledger' }),
+      })
+      const json = await res.json()
+      if (!res.ok) {
+        setError(json.error || 'Could not process refund dispute')
+        return
+      }
+      setActionMsg(`Refunded $${((json.refundCents ?? 0) / 100).toFixed(2)} back to your credit balance.`)
+      await refreshAll()
+    } catch {
+      setError('Network error submitting dispute')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleNoShowDispute(runId: string) {
+    setBusyAction(`noshow_${runId}`)
+    setError(null)
+    try {
+      const res = await fetch(`/api/booked/runs/${runId}/dispute-noshow`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Prospect no-show reported from Outcomes ledger' }),
+      })
+      const json = await res.json()
+      if (!res.ok) {
+        setError(json.error || 'Could not dispute no-show')
+        return
+      }
+      setActionMsg('Booking closed as no-show.')
+      await refreshAll()
+    } catch {
+      setError('Network error marking no-show')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleDirectBlast(
+    channels: 'both' | 'email' | 'linkedin',
+    specificRunIds?: string[],
+  ) {
+    const actionKey = specificRunIds ? `blast_${specificRunIds[0]}_${channels}` : `blast_${channels}`
+    setBusyAction(actionKey)
+    setError(null)
+    setActionMsg(null)
+    setEmailSetupBanner(false)
+
+    try {
+      const targetRuns = specificRunIds
+        ? runs.filter((r) => specificRunIds.includes(r.id))
+        : runs
+      // Never DM leads whose run is closed, replied or already in the meeting stage.
+      const linkedinTargets = targetRuns
+        .filter((r) => r.status !== 'completed' && !NO_DM_STEPS.has(r.currentStep))
+        .filter((r) => Boolean(r.lead.linkedinUrl && r.lead.linkedinUrl.includes('linkedin.com')))
+        .map((r) => r.lead.id)
+
+      // Launch LinkedIn Auto-DM first when requested so browser tab opens synchronously with user click!
+      let liLaunchedCount = 0
+      if ((channels === 'both' || channels === 'linkedin') && linkedinTargets.length > 0) {
+        try {
+          const batch = await startOneClickLinkedInAutopilot({
+            leadIds: Array.from(new Set(linkedinTargets)),
+          })
+          setAutopilotBatch(batch)
+          liLaunchedCount = batch.queuedItems.length
+        } catch (liErr) {
+          if (channels === 'linkedin') {
+            throw liErr
+          }
+        }
+      }
+
+      // Send Emails directly via connected mailbox
+      let emailsSent = 0
+      let emailsRemaining = 0
+      if (channels === 'both' || channels === 'email') {
+        const res = await fetch('/api/booked/blast', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            channels: 'email',
+            ...(specificRunIds ? { runIds: specificRunIds } : {}),
+          }),
+        })
+        const json = await res.json().catch(() => ({}))
+        if (!res.ok) {
+          throw new Error(json.error || 'Could not send emails')
+        }
+        emailsSent = json.emailsSent ?? 0
+        emailsRemaining = json.remaining ?? 0
+        if (json.emailNeedsSetup) {
+          setEmailSetupBanner(true)
+        } else if (emailsSent === 0 && json.emailErrors?.length > 0) {
+          setError(json.emailErrors[0])
+        } else if (emailsSent === 0 && json.alreadyContacted > 0 && channels === 'email') {
+          setActionMsg(`All ${json.alreadyContacted} lead${json.alreadyContacted === 1 ? ' was' : 's were'} already emailed — follow-ups go out automatically.`)
+        }
+      } else if (channels === 'linkedin') {
+        // Clear stale run errors in DB
+        fetch('/api/booked/blast', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            channels: 'linkedin',
+            ...(specificRunIds ? { runIds: specificRunIds } : {}),
+          }),
+        }).catch(() => {})
+      }
+
+      const parts: string[] = []
+      if (emailsSent > 0) parts.push(`Sent ${emailsSent} personalized email${emailsSent === 1 ? '' : 's'}`)
+      if (liLaunchedCount > 0) parts.push(`Launched ${liLaunchedCount} LinkedIn DM${liLaunchedCount === 1 ? '' : 's'}`)
+      if (parts.length > 0) {
+        const more = emailsRemaining > 0
+          ? ` ${emailsRemaining} email${emailsRemaining === 1 ? '' : 's'} still queued — click Send again to continue.`
+          : ''
+        setActionMsg(`✅ ${parts.join(' + ')}! Replies sync automatically to Unified Inbox.${more}`)
+      } else if (emailsRemaining > 0) {
+        setActionMsg(`${emailsRemaining} email${emailsRemaining === 1 ? '' : 's'} are being sent by another process — refresh in a minute.`)
+      }
+
+      await refreshAll()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to send outreach')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const showWizard = editingWizard || (!loading && dash && !dash.agent)
+  // Count only leads the blast would actually message (same steps the API picks).
+  const emailReadyCount = runs.filter(
+    (r) => Boolean(r.lead.email) && r.status !== 'completed' && UNSENT_EMAIL_STEPS.has(r.currentStep),
+  ).length
+  const linkedinReadyCount = runs.filter(
+    (r) =>
+      r.status !== 'completed' &&
+      !NO_DM_STEPS.has(r.currentStep) &&
+      Boolean(r.lead.linkedinUrl && r.lead.linkedinUrl.includes('linkedin.com')),
+  ).length
+
+  return (
+    <AppShell>
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {/* Header */}
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-xl sm:text-2xl font-bold text-gray-900 dark:text-gray-100 flex items-center gap-2">
+                <Bot className="w-6 h-6 text-blue-600" />
+                Booked AI Sales Agent
+              </h1>
+              {dash?.agent && <StatusBadge status={dash.agent.status} />}
+            </div>
+            <p className="text-sm text-gray-500 dark:text-gray-400">
+              Autonomous prospecting, personalized cold email, reply qualification & verified calendar booking.
+            </p>
+            {dash?.agent && (
+              <p className="text-xs text-gray-400 flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5" />
+                Last ran {formatRelativeAge(dash.heartbeat.lastTickAt)}
+                {dash.heartbeat.stale && (
+                  <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
+                    Heartbeat overdue (&gt;20m)
+                  </span>
+                )}
+              </p>
+            )}
+          </div>
+
+          {dash?.agent && !showWizard && (
+            <div className="flex flex-wrap items-center gap-2">
+              {dash.agent.status === 'running' ? (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => runAgentCommand('pause')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-800 dark:text-gray-200 hover:bg-gray-50 disabled:opacity-50"
+                >
+                  <Pause className="w-4 h-4" /> Pause
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => runAgentCommand('resume')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50"
+                >
+                  <Play className="w-4 h-4" /> Start / Resume
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => runAgentCommand('run_now')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
+              >
+                {busyAction === 'run_now' ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-4 h-4" />
+                )}
+                Run Now
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingWizard(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-200 hover:bg-gray-50"
+              >
+                <Settings2 className="w-4 h-4" /> Configure
+              </button>
+            </div>
+          )}
+        </div>
+
+        {dash?.killed && (
+          <div className="rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 p-4 text-sm text-amber-800 dark:text-amber-200 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+            <span>Global kill switch active (`BOOKED_ENABLED=false`). Background agent runs are paused.</span>
+          </div>
+        )}
+
+        {dash?.agent?.pausedReason && dash.agent.status !== 'running' && (
+          <div className="rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-4 py-3 text-sm text-amber-800 dark:text-amber-200 flex items-center justify-between gap-3 flex-wrap">
+            <span>
+              <strong>Agent paused:</strong> {dash.agent.pausedReason}
+            </span>
+            <Link href="/billing" className="text-blue-700 dark:text-blue-300 font-medium underline">
+              Check Billing & Credits
+            </Link>
+          </div>
+        )}
+
+        {error && (
+          <div className="rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 px-4 py-3 text-sm text-red-700 dark:text-red-300">
+            {error}
+          </div>
+        )}
+
+        {actionMsg && (
+          <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 px-4 py-3 text-sm font-medium text-emerald-800 dark:text-emerald-200">
+            {actionMsg}
+          </div>
+        )}
+
+        {emailSetupBanner && (
+          <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-4 py-3 text-sm text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3">
+            <span>
+              <strong>Connect your email mailbox once</strong> to send direct emails from your own Gmail / Outlook / domain!
+            </span>
+            <Link
+              href="/settings#email-accounts"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white transition-colors"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              Connect Email (30 sec) →
+            </Link>
+          </div>
+        )}
+
+        <LinkedInAutopilotBanner
+          batch={autopilotBatch}
+          onBatchChange={setAutopilotBatch}
+          onComplete={() => refreshAll()}
+        />
+
+        {loading && !dash ? (
+          <div className="py-16 flex justify-center">
+            <Loader2 className="w-7 h-7 text-blue-600 animate-spin" />
+          </div>
+        ) : showWizard && dash ? (
+          <BookedWizard
+            initialAgent={dash.agent}
+            emailAccounts={dash.emailAccounts}
+            meetingPages={dash.meetingPages}
+            balanceCents={dash.balanceCents}
+            onSaved={async () => {
+              setEditingWizard(false)
+              await refreshAll()
+            }}
+            onCancel={dash.agent ? () => setEditingWizard(false) : undefined}
+          />
+        ) : dash && dash.agent ? (
+          <>
+            {/* KPI Summary Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-4 space-y-2">
+                <div className="flex items-center justify-between text-xs text-gray-500">
+                  <span>Credit Balance</span>
+                  <CreditCard className="w-4 h-4 text-blue-600" />
+                </div>
+                <p className="text-2xl font-bold text-gray-900 dark:text-gray-100">
+                  ${(dash.balanceCents / 100).toFixed(2)}
+                </p>
+                <div className="flex items-center justify-between text-xs">
+                  <Link href="/billing" className="text-blue-600 font-medium hover:underline">
+                    Top up credits →
+                  </Link>
+                  <Link href="/outreach-queue" className="text-gray-500 hover:underline">
+                    Queue ({dash.pendingDraftsCount})
+                  </Link>
+                </div>
+              </div>
+
+              <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-4 space-y-1">
+                <span className="text-xs text-gray-500">Leads Researched ($0.05)</span>
+                <p className="text-2xl font-bold text-gray-900 dark:text-gray-100">
+                  {dash.agent.leadsResearched}
+                </p>
+                <p className="text-xs text-gray-500">
+                  Spend: ${(dash.spendByType.lead_researched / 100).toFixed(2)} · ICP &ge; {dash.agent.minScore}
+                </p>
+              </div>
+
+              <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-4 space-y-1">
+                <span className="text-xs text-gray-500 flex items-center gap-1">
+                  Positive Replies ($2.00) <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                </span>
+                <p className="text-2xl font-bold text-gray-900 dark:text-gray-100">
+                  {dash.agent.repliesReceived}
+                </p>
+                <p className="text-xs text-gray-500">
+                  Spend: ${(dash.spendByType.positive_reply / 100).toFixed(2)}
+                </p>
+              </div>
+
+              <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-4 space-y-1">
+                <span className="text-xs text-gray-500 flex items-center gap-1">
+                  Verified Meetings ($25) <CalendarCheck className="w-3.5 h-3.5 text-emerald-600" />
+                </span>
+                <p className="text-2xl font-bold text-gray-900 dark:text-gray-100">
+                  {dash.agent.meetingsBooked}
+                </p>
+                <p className="text-xs text-gray-500">
+                  Spend: ${(dash.spendByType.meeting_verified / 100).toFixed(2)}
+                </p>
+              </div>
+            </div>
+
+            {/* Stage Funnel Bar */}
+            <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-4">
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-gray-500">
+                  Live Agent Stage Funnel
+                </h2>
+                {stepFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setStepFilter('all')}
+                    className="text-xs text-blue-600 hover:underline"
+                  >
+                    Clear filter
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {FUNNEL_LABELS.map(({ key, label }) => {
+                  const count = dash.funnel[key] ?? 0
+                  const active = stepFilter === key
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setStepFilter(active ? 'all' : key)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                        active
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-gray-50 dark:bg-gray-800/60 text-gray-700 dark:text-gray-300 border-gray-200 dark:border-gray-700 hover:bg-gray-100'
+                      }`}
+                    >
+                      {label}: <strong>{count}</strong>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            {/* Tabs */}
+            <div className="flex items-center gap-2 border-b border-gray-200 dark:border-gray-800">
+              <button
+                type="button"
+                onClick={() => setActiveTab('runs')}
+                className={`px-4 py-2 text-sm font-medium border-b-2 -mb-px ${
+                  activeTab === 'runs'
+                    ? 'border-blue-600 text-blue-600'
+                    : 'border-transparent text-gray-500 hover:text-gray-800'
+                }`}
+              >
+                Runs ({runs.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('outcomes')}
+                className={`px-4 py-2 text-sm font-medium border-b-2 -mb-px ${
+                  activeTab === 'outcomes'
+                    ? 'border-blue-600 text-blue-600'
+                    : 'border-transparent text-gray-500 hover:text-gray-800'
+                }`}
+              >
+                Outcomes & Disputes ({dash.outcomes.length})
+              </button>
+            </div>
+
+            {activeTab === 'runs' ? (
+              <div className="space-y-4">
+                {/* 1-Click Direct Multi-Channel Outreach Bar */}
+                {runs.length > 0 && (
+                  <div className="rounded-2xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/30 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5 shadow-sm">
+                    <div className="space-y-0.5">
+                      <p className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                        <Zap className="w-4 h-4 text-blue-600" />
+                        1-Click Direct Multi-Channel Outreach ({runs.length} Leads)
+                      </p>
+                      <p className="text-xs text-gray-600 dark:text-gray-300">
+                        Instantly message all fetched leads through your connected Email ({emailReadyCount}) &amp; LinkedIn DM ({linkedinReadyCount}) with your booking link included.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busyAction !== null || (emailReadyCount === 0 && linkedinReadyCount === 0)}
+                        onClick={() => void handleDirectBlast('both')}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-sm disabled:opacity-60 transition-colors"
+                      >
+                        {busyAction === 'blast_both' ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Send className="w-4 h-4" />
+                        )}
+                        ⚡ 1-Click Send All (Email + LinkedIn)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null || emailReadyCount === 0}
+                        onClick={() => void handleDirectBlast('email')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-50 transition-colors"
+                      >
+                        {busyAction === 'blast_email' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Mail className="w-3.5 h-3.5 text-emerald-600" />
+                        )}
+                        Send Emails ({emailReadyCount})
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null || linkedinReadyCount === 0}
+                        onClick={() => void handleDirectBlast('linkedin')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-50 transition-colors"
+                      >
+                        {busyAction === 'blast_linkedin' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Send className="w-3.5 h-3.5 text-blue-600" />
+                        )}
+                        LinkedIn DMs ({linkedinReadyCount})
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+              <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 overflow-hidden">
+                <div className="p-3 sm:p-4 border-b border-gray-100 dark:border-gray-800 flex flex-wrap items-center gap-3">
+                  <div className="relative flex-1 min-w-[200px]">
+                    <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" />
+                    <input
+                      value={searchQ}
+                      onChange={(e) => setSearchQ(e.target.value)}
+                      placeholder="Filter runs by lead name, company, or email..."
+                      className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-950 text-sm text-gray-900 dark:text-gray-100"
+                    />
+                  </div>
+                  <select
+                    value={stepFilter}
+                    onChange={(e) => setStepFilter(e.target.value)}
+                    className="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-950 px-3 py-1.5 text-sm text-gray-800 dark:text-gray-200"
+                  >
+                    <option value="all">All Steps</option>
+                    {FUNNEL_LABELS.map((f) => (
+                      <option key={f.key} value={f.key}>
+                        {f.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {runs.length === 0 ? (
+                  <div className="p-8 text-center text-sm text-gray-500">
+                    No leads in this view yet. Click <strong>Run Now</strong> above or check your ICP configuration.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-gray-100 dark:divide-gray-800">
+                    {runs.map((r) => (
+                      <div
+                        key={r.id}
+                        className="p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3 hover:bg-gray-50/70 dark:hover:bg-gray-800/30"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="text-sm font-semibold text-gray-900 dark:text-gray-100 truncate">
+                            {r.lead.firstName} {r.lead.lastName ?? ''}
+                            {r.lead.company ? (
+                              <span className="font-normal text-gray-500"> · {r.lead.company}</span>
+                            ) : null}
+                          </p>
+                          <p className="text-xs text-gray-500 truncate">
+                            {r.lead.email || 'No email'} · ICP {r.lead.score}/100 · Follow-ups {r.followUpsSent} · Events {r._count.events}
+                          </p>
+                          {r.error && (
+                            <p className="text-xs text-blue-600 dark:text-blue-400 truncate max-w-md">
+                              {formatFriendlyRunError(r.error)}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
+                          {r.lead.email && r.currentStep !== 'waiting_reply' && r.currentStep !== 'meeting_verified' && (
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              onClick={() => void handleDirectBlast('email', [r.id])}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800 disabled:opacity-50 transition-colors"
+                              title={`Send email to ${r.lead.email}`}
+                            >
+                              {busyAction === `blast_${r.id}_email` ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Mail className="w-3 h-3" />
+                              )}
+                              Email
+                            </button>
+                          )}
+                          {r.lead.linkedinUrl && (
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              onClick={() => void handleDirectBlast('linkedin', [r.id])}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800 disabled:opacity-50 transition-colors"
+                              title="Send LinkedIn DM"
+                            >
+                              {busyAction === `blast_${r.id}_linkedin` ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Send className="w-3 h-3" />
+                              )}
+                              LinkedIn
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleCreateDealPaymentLink(r)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800 disabled:opacity-50 transition-colors"
+                            title="Generate a Stripe Payment Link + finalized Quote that auto-closes the CRM Deal when paid"
+                          >
+                            {busyAction === `deallink_${r.id}` ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <CreditCard className="w-3 h-3" />
+                            )}
+                            Payment Link
+                          </button>
+                          <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300">
+                            {r.currentStep.replace(/_/g, ' ')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedRunId(r.id)}
+                            className="px-3 py-1 rounded-lg text-xs font-medium border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-800 dark:text-gray-200"
+                          >
+                            Inspect
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              </div>
+            ) : (
+              <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 divide-y divide-gray-100 dark:divide-gray-800">
+                {dash.outcomes.length === 0 ? (
+                  <div className="p-8 text-center text-sm text-gray-500">
+                    No billable outcomes recorded yet. You only pay when qualified leads are found, replied, or verified.
+                  </div>
+                ) : (
+                  dash.outcomes.map((o) => {
+                    const leadLabel = o.agentRun?.lead
+                      ? `${o.agentRun.lead.firstName} ${o.agentRun.lead.lastName ?? ''} (${o.agentRun.lead.company || o.agentRun.lead.email || ''})`
+                      : o.agentRunId
+                    return (
+                      <div key={o.id} className="p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="text-sm font-medium text-gray-900 dark:text-gray-100 truncate">
+                            {o.type.replace(/_/g, ' ')} — ${(o.amountCents / 100).toFixed(2)}
+                          </p>
+                          <p className="text-xs text-gray-500 truncate">
+                            {leadLabel} · {new Date(o.createdAt).toLocaleString()}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 flex-shrink-0">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
+                              o.status === 'refunded'
+                                ? 'bg-gray-100 text-gray-600'
+                                : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                            }`}
+                          >
+                            {o.status}
+                          </span>
+                          {o.status === 'charged' && (
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              onClick={() => handleDisputeOutcome(o.id)}
+                              className="px-2.5 py-1 rounded-lg text-xs font-medium border border-gray-200 dark:border-gray-700 hover:bg-gray-50 text-gray-700 dark:text-gray-300 disabled:opacity-50"
+                            >
+                              Dispute / Refund
+                            </button>
+                          )}
+                          {o.agentRun?.bookingId && !o.agentRun.meetingVerified && (
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              onClick={() => handleNoShowDispute(o.agentRun!.id)}
+                              className="px-2.5 py-1 rounded-lg text-xs font-medium bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-50"
+                            >
+                              Report No-Show
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            )}
+          </>
+        ) : null}
+
+        {selectedRunId && (
+          <BookedRunDrawer
+            runId={selectedRunId}
+            onClose={() => setSelectedRunId(null)}
+            onChanged={refreshAll}
+          />
+        )}
+      </div>
+    </AppShell>
+  )
+}
