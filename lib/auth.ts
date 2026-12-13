@@ -166,7 +166,11 @@ const {
 export { handlers, signIn, signOut }
 
 export async function auth() {
-  const session = await nextAuth().catch(() => null)
-  if (session?.user?.id) return session
+  try {
+    const session = await nextAuth()
+    if (session?.user?.id) return session
+  } catch {
+    // Fall back to demo sandbox session when no NextAuth request cookie/store is present
+  }
   return getPublicJudgeSandboxSession()
 }
