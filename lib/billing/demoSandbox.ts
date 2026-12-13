@@ -4,7 +4,7 @@ import { prisma } from '@/lib/prisma'
 import { checkRateLimit } from '@/lib/rateLimit'
 import { isStripeConfigured, isStripeTestMode } from './stripe'
 
-export const PUBLIC_JUDGE_DEMO_EMAIL = 'public-hackathon-judge@booked-demo.ai'
+export const PUBLIC_JUDGE_DEMO_EMAIL = 'demo@booked.agent'
 
 /**
  * Resolves the authenticated session user ID, or — when `publicDemo` is explicitly

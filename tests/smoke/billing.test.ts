@@ -954,7 +954,7 @@ describe('Stripe & billing API routes + Control Plane webhooks', () => {
       .mockResolvedValueOnce({ id: 'judge_sandbox_1' } as never)
       .mockResolvedValueOnce({
         id: 'judge_sandbox_1',
-        email: 'public-hackathon-judge@booked-demo.ai',
+        email: 'demo@booked.agent',
         name: 'Stripe Hackathon Judge (Public Sandbox)',
         plan: 'pro',
         activeEntitlements: [],
